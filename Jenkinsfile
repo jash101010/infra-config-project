@@ -9,23 +9,32 @@ pipeline {
     stages {
         stage('Checkout Code') {
             steps {
-                git branch: 'master', url: 'https://github.com/jash101010/infra-config-project.git'
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    git branch: 'master', url: 'https://github.com/jash101010/infra-config-project.git'
+                }
             }
         }
 
         stage('Terraform Init & Apply') {
             steps {
-                withCredentials([[
-                    $class: 'AmazonWebServicesCredentialsBinding',
-                    credentialsId: 'aws-credentials'
-                ]]) {
-                    dir('terraform') {
-                        sh '''
-                        terraform init
-                        terraform apply -auto-approve \
-                          -var="aws_access_key=$AWS_ACCESS_KEY_ID" \
-                          -var="aws_secret_key=$AWS_SECRET_ACCESS_KEY"
-                        '''
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    withCredentials([[
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-credentials'
+                    ]]) {
+                        dir('terraform') {
+                            timeout(time: 10, unit: 'MINUTES') {
+                                sh '''
+                                for i in {1..3}; do
+                                  terraform init && break || sleep 10
+                                done
+
+                                terraform apply -auto-approve \
+                                  -var="aws_access_key=$AWS_ACCESS_KEY_ID" \
+                                  -var="aws_secret_key=$AWS_SECRET_ACCESS_KEY" || exit 1
+                                '''
+                            }
+                        }
                     }
                 }
             }
@@ -33,18 +42,24 @@ pipeline {
 
         stage('Generate Dynamic Inventory') {
             steps {
-                script {
-                    def ips = sh(
-                        script: "cd terraform && terraform output -json instance_ips | jq -r '.value[]'",
-                        returnStdout: true
-                    ).trim().split("\n")
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    script {
+                        def ips = sh(
+                            script: "cd terraform && terraform output -json instance_ips | jq -r '.value[]'",
+                            returnStdout: true
+                        ).trim().split("\n")
 
-                    withCredentials([sshUserPrivateKey(credentialsId: 'ec2-ssh-key', keyFileVariable: 'SSH_KEY')]) {
-                        def inventoryContent = "[web]\n" + ips.collect {
-                            "${it} ansible_user=ubuntu ansible_ssh_private_key_file=${SSH_KEY}"
-                        }.join("\n")
+                        if (ips.size() == 0) {
+                            error("No IPs found in Terraform output.")
+                        }
 
-                        writeFile file: "${ANSIBLE_INVENTORY}", text: inventoryContent
+                        withCredentials([sshUserPrivateKey(credentialsId: 'ec2-ssh-key', keyFileVariable: 'SSH_KEY')]) {
+                            def inventoryContent = "[web]\n" + ips.collect {
+                                "${it} ansible_user=ubuntu ansible_ssh_private_key_file=${SSH_KEY}"
+                            }.join("\n")
+
+                            writeFile file: "${ANSIBLE_INVENTORY}", text: inventoryContent
+                        }
                     }
                 }
             }
@@ -52,7 +67,11 @@ pipeline {
 
         stage('Run Ansible Playbook') {
             steps {
-                sh "ansible-playbook -i ${ANSIBLE_INVENTORY} ${ANSIBLE_PLAYBOOK}"
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    timeout(time: 10, unit: 'MINUTES') {
+                        sh "ansible-playbook -i ${ANSIBLE_INVENTORY} ${ANSIBLE_PLAYBOOK} || exit 1"
+                    }
+                }
             }
         }
     }
