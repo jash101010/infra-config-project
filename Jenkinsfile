@@ -1,32 +1,58 @@
 pipeline {
     agent any
+
     environment {
-        GIT_REPO = 'https://github.com/jash101010/infra-automation.git'
+        ANSIBLE_INVENTORY = "ansible/inventory"
+        ANSIBLE_PLAYBOOK = "ansible/playbook.yml"
     }
+
     stages {
-        stage('Terraform Init and Apply') {
+        stage('Checkout Code') {
             steps {
-                sh '''
-                cd terraform
-                terraform init
-                terraform apply -auto-approve
-                '''
+                git branch: 'master', url: 'https://github.com/jash101010/infra-config-project.git'
             }
         }
-        stage('Extract IPs') {
+
+        stage('Terraform Init & Apply') {
             steps {
-                sh '''
-                cd terraform
-                terraform output -json > ../ansible/inventory.json
-                '''
+                withCredentials([[
+                    $class: 'AmazonWebServicesCredentialsBinding',
+                    credentialsId: 'aws-credentials'
+                ]]) {
+                    dir('terraform') {
+                        sh '''
+                        terraform init
+                        terraform apply -auto-approve \
+                          -var="aws_access_key=$AWS_ACCESS_KEY_ID" \
+                          -var="aws_secret_key=$AWS_SECRET_ACCESS_KEY"
+                        '''
+                    }
+                }
             }
         }
-        stage('Run Ansible') {
+
+        stage('Generate Dynamic Inventory') {
             steps {
-                sh '''
-                cd ansible
-                ansible-playbook -i inventory.json playbook.yml
-                '''
+                script {
+                    def ips = sh(
+                        script: "cd terraform && terraform output -json instance_ips | jq -r '.value[]'",
+                        returnStdout: true
+                    ).trim().split("\n")
+
+                    withCredentials([sshUserPrivateKey(credentialsId: 'ec2-ssh-key', keyFileVariable: 'SSH_KEY')]) {
+                        def inventoryContent = "[web]\n" + ips.collect {
+                            "${it} ansible_user=ubuntu ansible_ssh_private_key_file=${SSH_KEY}"
+                        }.join("\n")
+
+                        writeFile file: "${ANSIBLE_INVENTORY}", text: inventoryContent
+                    }
+                }
+            }
+        }
+
+        stage('Run Ansible Playbook') {
+            steps {
+                sh "ansible-playbook -i ${ANSIBLE_INVENTORY} ${ANSIBLE_PLAYBOOK}"
             }
         }
     }
