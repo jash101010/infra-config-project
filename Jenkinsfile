@@ -4,7 +4,7 @@ pipeline {
         GIT_REPO = 'https://github.com/jash101010/infra-automation.git'
     }
     stages {
-        stage('Terraform Init & Apply') {
+        stage('Terraform Init and Apply') {
             steps {
                 sh '''
                 cd terraform
